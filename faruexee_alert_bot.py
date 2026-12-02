@@ -60,7 +60,7 @@ SYMBOLS = [
     "XAUUSDT","XAGUSDT","XPTUSDT","CLUSDT"
 ]
 
-TIMEFRAMES = ["30m", "1H", "4H", "1D"]   # Timeframes to scan
+TIMEFRAMES = ["1H", "4H", "1D"]   # Timeframes to scan (30m dropped)
 
 CHECK_INTERVAL = 60    # Seconds between each bot run
 
@@ -76,10 +76,11 @@ ATR_LEN           = 14     # Fix E — ATR period
 ATR_MULT          = 0.5    # Fix E — ATR SL multiplier
 SL_BUFFER         = 0.1    # Fallback SL buffer × zone height (matches Pine default)
 MIN_RR            = 1.5    # Fix D — reject zones where TP1 < N × SL distance
-FIRE_ON_2ND_TEST  = False  # Fire immediately on the first tap (not 2nd test)
-REQUIRE_REJECTION = False  # Any wick into the zone counts — no waiting for close back outside
+FIRE_ON_2ND_TEST  = False  # Any tap qualifies — 1st or 2nd
+REQUIRE_REJECTION = True   # Only alert when the tap candle closes BACK OUTSIDE the zone
 USE_HTF_FILTER    = True   # Fix F — only alert when HTF trend agrees
 USE_FVG_FILTER    = False  # Pine default — showImb=false; FVG filter off
+SEND_NEW_ZONE_ALERTS = False  # Do not ping Discord when a zone is formed — only on confirmed tap
 
 HTF_MAP = {                # Fix F — which HTF to check per scanning timeframe
     "30m": "1H",
@@ -1349,7 +1350,10 @@ def run_bot():
                     else:
                         print(f"  [ERROR] Tap alert failed — will retry next run.")
 
-            # ── Alert for new zones ──
+            # ── Alert for new zones (gated by SEND_NEW_ZONE_ALERTS) ──
+            # On first run we still record zones silently so taps can be tracked.
+            if not SEND_NEW_ZONE_ALERTS and not _is_first_run:
+                continue
             for zone in active_zones:
                 state_key = f"{key_prefix}_{zone['zone_id']}"
 
