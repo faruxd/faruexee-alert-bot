@@ -60,7 +60,7 @@ SYMBOLS = [
     "XAUUSDT","XAGUSDT","XPTUSDT","CLUSDT"
 ]
 
-TIMEFRAMES = ["1H", "4H", "1D"]   # Timeframes to scan (30m dropped)
+TIMEFRAMES = ["30m", "1H", "4H", "1D"]   # Timeframes to scan
 
 CHECK_INTERVAL = 60    # Seconds between each bot run
 
