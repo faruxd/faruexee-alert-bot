@@ -76,15 +76,10 @@ ATR_LEN           = 14     # Fix E — ATR period
 ATR_MULT          = 0.5    # Fix E — ATR SL multiplier
 SL_BUFFER         = 0.1    # Fallback SL buffer × zone height (matches Pine default)
 MIN_RR            = 1.5    # Fix D — reject zones where TP1 < N × SL distance
-FIRE_ON_2ND_TEST  = False  # Any tap qualifies — 1st or 2nd
-# A confirmation candle is a body-dominant candle matching the zone direction:
-#   demand → bullish AND body > combined wicks
-#   supply → bearish AND body > combined wicks
-# Close may be INSIDE or OUTSIDE the zone.
-REQUIRE_CONFIRMATION = True
+FIRE_ON_2ND_TEST  = False  # Fire immediately on the first tap (not 2nd test)
+REQUIRE_REJECTION = False  # Any wick into the zone counts — no waiting for close back outside
 USE_HTF_FILTER    = True   # Fix F — only alert when HTF trend agrees
 USE_FVG_FILTER    = False  # Pine default — showImb=false; FVG filter off
-SEND_NEW_ZONE_ALERTS = False  # Do not ping Discord when a zone is formed — only on confirmed tap
 
 HTF_MAP = {                # Fix F — which HTF to check per scanning timeframe
     "30m": "1H",
@@ -243,28 +238,6 @@ def calc_atr(highs, lows, closes, length):
             atr[i] = (atr[i - 1] * (length - 1) + tr[i]) / length
 
     return atr
-
-
-def is_confirmation_candle(o, h, l, c, side):
-    """
-    Confirmation candle check for a zone tap.
-    - Direction matches the zone side:
-        side == "buy"  → candle must be bullish  (close > open)
-        side == "sell" → candle must be bearish  (close < open)
-    - Body must dominate the wicks:
-        body > combined_wicks   ⇔   body * 2 > total_range
-    - Close may be inside or outside the zone (caller decides).
-    Doji or zero-range bars never count as confirmations.
-    """
-    rng  = h - l
-    body = abs(c - o)
-    if rng <= 0 or body <= 0:
-        return False
-    if body * 2 <= rng:
-        return False
-    if side == "buy":
-        return c > o
-    return c < o
 
 
 def find_base_candle(opens, highs, lows, closes, impulse_bar, side):
@@ -572,82 +545,81 @@ def run_indicator(candles):
         bull_gap     = lows[i]  > highs[i - 2]
         bear_gap     = highs[i] < lows[i - 2]
 
-        # ── Demand tap tracking with delayed-confirmation support ──
-        # Rules:
-        # - "taps" counts distinct entries into the zone (wasIn prevents re-counting).
-        # - A zone only fires when BOTH conditions are met on some bar:
-        #     (a) tap-count threshold has been reached
-        #         (FIRE_ON_2ND_TEST=True → taps ≥ 2, False → taps ≥ 1)
-        #     (b) the current bar's low is inside the zone AND the bar is a
-        #         body-dominant bullish candle (confirmation)
-        # - If a wick happens without confirmation, the zone STAYS ALIVE so a
-        #   later confirmation candle can still trigger the alert.
-        # - The zone is only consumed once it actually fires.
+        # ── Fix G: demand tap tracking (wasIn prevents double-counting) ──
         new_demand = []
         for z in demand_zones:
             was_in  = z.get("was_in", False)
             is_in   = i > z["bar"] and lows[i] <= z["top"]
             new_tap = is_in and not was_in
-            taps    = z.get("taps", 0) + (1 if new_tap else 0)
 
-            can_fire = (taps >= 2) if FIRE_ON_2ND_TEST else (taps >= 1)
-            confirm_ok = (not REQUIRE_CONFIRMATION) or is_confirmation_candle(
-                opens[i], highs[i], lows[i], closes[i], "buy"
-            )
-            should_fire = is_in and can_fire and confirm_ok
-
-            if should_fire:
-                if i == n - 1:
-                    tapped_cands.append({
-                        "zone_id":    f"demand_{z['ts']}_{round(z['top'], 6)}",
-                        "side":       "buy",
-                        "zone_top":   z["top"],
-                        "zone_bot":   z["bot"],
-                        "entry":      z["entry"],
-                        "sl":         z["sl"],
-                        "tp1":        z["tp1"],
-                        "tp2":        z["tp2"],
-                        "tp3":        z["tp3"],
-                        "created_ts": z["ts"],
-                    })
-                # Zone consumed on confirmed fire — do not keep.
-                continue
-
-            # Not firing this bar — keep zone alive with updated state.
-            new_demand.append({**z, "taps": taps, "was_in": is_in})
+            if new_tap:
+                new_taps = z.get("taps", 0) + 1
+                if FIRE_ON_2ND_TEST and new_taps < 2:
+                    # 1st tap — Pine keeps zone alive (tested), no alert
+                    new_demand.append({**z, "taps": new_taps, "was_in": True})
+                else:
+                    # Fire alert on 2nd tap (or 1st if FIRE_ON_2ND_TEST=False).
+                    # Pine entry requires rejection close: close > zone_top.
+                    rejection_ok = (not REQUIRE_REJECTION) or (closes[i] > z["top"])
+                    if i == n - 1 and rejection_ok:
+                        tapped_cands.append({
+                            "zone_id":    f"demand_{z['ts']}_{round(z['top'], 6)}",
+                            "side":       "buy",
+                            "zone_top":   z["top"],
+                            "zone_bot":   z["bot"],
+                            "entry":      z["entry"],
+                            "sl":         z["sl"],
+                            "tp1":        z["tp1"],
+                            "tp2":        z["tp2"],
+                            "tp3":        z["tp3"],
+                            "created_ts": z["ts"],
+                        })
+                    # Pine: on 2nd tap the zone is deleted. On 1st tap w/o rejection,
+                    # keep zone alive so a future rejection can fire.
+                    if FIRE_ON_2ND_TEST:
+                        # 2nd tap — always consume zone (Pine deletes)
+                        pass
+                    else:
+                        # 1st tap mode — consume regardless
+                        pass
+            elif is_in:
+                new_demand.append({**z, "was_in": True})
+            else:
+                new_demand.append({**z, "was_in": False})
         demand_zones = new_demand
 
-        # ── Supply tap tracking with delayed-confirmation support (see demand above) ──
+        # ── Fix G: supply tap tracking ──
         new_supply = []
         for z in supply_zones:
             was_in  = z.get("was_in", False)
             is_in   = i > z["bar"] and highs[i] >= z["bot"]
             new_tap = is_in and not was_in
-            taps    = z.get("taps", 0) + (1 if new_tap else 0)
 
-            can_fire = (taps >= 2) if FIRE_ON_2ND_TEST else (taps >= 1)
-            confirm_ok = (not REQUIRE_CONFIRMATION) or is_confirmation_candle(
-                opens[i], highs[i], lows[i], closes[i], "sell"
-            )
-            should_fire = is_in and can_fire and confirm_ok
-
-            if should_fire:
-                if i == n - 1:
-                    tapped_cands.append({
-                        "zone_id":    f"supply_{z['ts']}_{round(z['bot'], 6)}",
-                        "side":       "sell",
-                        "zone_top":   z["top"],
-                        "zone_bot":   z["bot"],
-                        "entry":      z["entry"],
-                        "sl":         z["sl"],
-                        "tp1":        z["tp1"],
-                        "tp2":        z["tp2"],
-                        "tp3":        z["tp3"],
-                        "created_ts": z["ts"],
-                    })
-                continue
-
-            new_supply.append({**z, "taps": taps, "was_in": is_in})
+            if new_tap:
+                new_taps = z.get("taps", 0) + 1
+                if FIRE_ON_2ND_TEST and new_taps < 2:
+                    # 1st tap — Pine keeps zone alive (tested), no alert
+                    new_supply.append({**z, "taps": new_taps, "was_in": True})
+                else:
+                    # 2nd tap fire. Pine entry requires rejection close: close < zone_bot.
+                    rejection_ok = (not REQUIRE_REJECTION) or (closes[i] < z["bot"])
+                    if i == n - 1 and rejection_ok:
+                        tapped_cands.append({
+                            "zone_id":    f"supply_{z['ts']}_{round(z['bot'], 6)}",
+                            "side":       "sell",
+                            "zone_top":   z["top"],
+                            "zone_bot":   z["bot"],
+                            "entry":      z["entry"],
+                            "sl":         z["sl"],
+                            "tp1":        z["tp1"],
+                            "tp2":        z["tp2"],
+                            "tp3":        z["tp3"],
+                            "created_ts": z["ts"],
+                        })
+            elif is_in:
+                new_supply.append({**z, "was_in": True})
+            else:
+                new_supply.append({**z, "was_in": False})
         supply_zones = new_supply
 
         demand_reg = [z for z in demand_reg
@@ -738,22 +710,17 @@ def run_indicator(candles):
             "created_ts": z["ts"],
         })
 
-    # ── Live candle tap detection ──
-    # Fires when live candle wicks into zone AND is a body-dominant
-    # confirmation candle matching the zone side. Close may be inside
-    # or outside the zone.
+    # ── Live candle tap detection (Pine entry signal criteria) ──
+    # Fires when live candle wicks into zone AND has closed back outside it.
     # In 2nd-test mode, zone must already have taps >= 1 (been tested).
-    live_open  = float(live_candle[1])
     live_high  = float(live_candle[2])
     live_low   = float(live_candle[3])
     live_close = float(live_candle[4])
 
     for z in demand_zones:
-        wick_in    = live_low <= z["top"]
-        confirm_ok = (not REQUIRE_CONFIRMATION) or is_confirmation_candle(
-            live_open, live_high, live_low, live_close, "buy"
-        )
-        if not (wick_in and confirm_ok):
+        wick_in      = live_low <= z["top"]
+        rejection_ok = (not REQUIRE_REJECTION) or (live_close > z["top"])
+        if not (wick_in and rejection_ok):
             continue
         if FIRE_ON_2ND_TEST and z.get("taps", 0) < 1:
             continue
@@ -771,11 +738,9 @@ def run_indicator(candles):
         })
 
     for z in supply_zones:
-        wick_in    = live_high >= z["bot"]
-        confirm_ok = (not REQUIRE_CONFIRMATION) or is_confirmation_candle(
-            live_open, live_high, live_low, live_close, "sell"
-        )
-        if not (wick_in and confirm_ok):
+        wick_in      = live_high >= z["bot"]
+        rejection_ok = (not REQUIRE_REJECTION) or (live_close < z["bot"])
+        if not (wick_in and rejection_ok):
             continue
         if FIRE_ON_2ND_TEST and z.get("taps", 0) < 1:
             continue
@@ -1384,10 +1349,7 @@ def run_bot():
                     else:
                         print(f"  [ERROR] Tap alert failed — will retry next run.")
 
-            # ── Alert for new zones (gated by SEND_NEW_ZONE_ALERTS) ──
-            # On first run we still record zones silently so taps can be tracked.
-            if not SEND_NEW_ZONE_ALERTS and not _is_first_run:
-                continue
+            # ── Alert for new zones ──
             for zone in active_zones:
                 state_key = f"{key_prefix}_{zone['zone_id']}"
 
