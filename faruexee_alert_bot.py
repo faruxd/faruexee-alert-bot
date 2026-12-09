@@ -81,6 +81,15 @@ REQUIRE_REJECTION = False  # Any wick into the zone counts — no waiting for cl
 USE_HTF_FILTER    = True   # Fix F — only alert when HTF trend agrees
 USE_FVG_FILTER    = False  # Pine default — showImb=false; FVG filter off
 
+# ── Follow-up "confirmation candle" alert (third alert per zone) ──
+# Fires AFTER a tap alert. Watches each tap-alerted zone for the first
+# body-dominant candle in the zone's direction whose wick touches the zone.
+#   demand → bullish candle (close > open) AND body > wicks AND low ≤ zone_top
+#   supply → bearish candle (close < open) AND body > wicks AND high ≥ zone_bot
+# Expires 72h after the tap.
+SEND_CONFIRMATION_ALERTS      = True
+CONFIRMATION_WINDOW_HOURS     = 72
+
 HTF_MAP = {                # Fix F — which HTF to check per scanning timeframe
     "30m": "1H",
     "1H":  "4H",
@@ -238,6 +247,23 @@ def calc_atr(highs, lows, closes, length):
             atr[i] = (atr[i - 1] * (length - 1) + tr[i]) / length
 
     return atr
+
+
+def is_confirmation_candle(o, h, l, c, side):
+    """
+    Body-dominant candle in the zone's direction. Used for the follow-up
+    "confirmation candle" alert that fires after a tap alert.
+      side == "buy"  → bullish (c > o)  AND body > combined wicks
+      side == "sell" → bearish (c < o)  AND body > combined wicks
+    Doji or zero-range bars never count.
+    """
+    rng  = h - l
+    body = abs(c - o)
+    if rng <= 0 or body <= 0:
+        return False
+    if body * 2 <= rng:
+        return False
+    return (c > o) if side == "buy" else (c < o)
 
 
 def find_base_candle(opens, highs, lows, closes, impulse_bar, side):
@@ -988,6 +1014,66 @@ def send_discord_tap_alert(symbol, timeframe, zone_info):
         return False
 
 
+def send_discord_confirmation_alert(symbol, timeframe, zone_info):
+    """Follow-up alert after a tap: a body-dominant candle confirmed the zone."""
+
+    side      = zone_info["side"]
+    zone_top  = zone_info.get("zone_top", zone_info["entry"])
+    zone_bot  = zone_info.get("zone_bot", zone_info["entry"])
+    entry     = zone_info["entry"]
+    sl        = zone_info["sl"]
+    tp1       = zone_info["tp1"]
+    tp2       = zone_info.get("tp2")
+    tp3       = zone_info.get("tp3")
+
+    is_long   = side == "buy"
+    direction = "LONG  —  Demand Zone" if is_long else "SHORT  —  Supply Zone"
+    arrow     = "⬆️" if is_long else "⬇️"
+
+    sl_dist = abs(entry - sl)
+    rr1     = round(abs(tp1 - entry) / sl_dist, 2) if sl_dist > 0 else "—"
+
+    tp_lines = [f"`{round(tp1, 6)}`  *(1:{rr1}R)*"]
+    if tp2 is not None:
+        rr2 = round(abs(tp2 - entry) / sl_dist, 2) if sl_dist > 0 else "—"
+        tp_lines.append(f"`{round(tp2, 6)}`  *(1:{rr2}R)*")
+    if tp3 is not None:
+        rr3 = round(abs(tp3 - entry) / sl_dist, 2) if sl_dist > 0 else "—"
+        tp_lines.append(f"`{round(tp3, 6)}`  *(1:{rr3}R)*")
+
+    zone_range = f"`{round(zone_bot, 6)}  —  {round(zone_top, 6)}`"
+
+    fields = [
+        {"name": "Direction",           "value": f"{arrow}  **{direction}**", "inline": False},
+        {"name": "Zone (Entry Range)",  "value": zone_range,                  "inline": True},
+        {"name": "Stop Loss",           "value": f"`{round(sl, 6)}`",         "inline": True},
+        {"name": "​",              "value": "​",                    "inline": True},
+        {"name": f"Take Profit  ({len(tp_lines)} target{'s' if len(tp_lines) > 1 else ''})",
+         "value": "\n".join(tp_lines),  "inline": False},
+        {"name": "Setup",
+         "value": "**Confirmation candle closed.** Body-dominant candle in the zone's direction — entry now valid.",
+         "inline": False},
+    ]
+
+    embed = {
+        "title":     f"✅  Confirmation Candle  |  {symbol}  {timeframe}",
+        "color":     0x00E676,   # bright green — distinct from zone (green/red) and tap (orange)
+        "fields":    fields,
+        "footer":    {"text": "FARUEXEE Alert Bot"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+    try:
+        resp = requests.post(DISCORD_WEBHOOK, json={"embeds": [embed]}, timeout=10)
+        if resp.status_code == 204:
+            return True
+        print(f"  [ERROR] Confirmation alert webhook returned {resp.status_code}: {resp.text}")
+        return False
+    except Exception as e:
+        print(f"  [ERROR] Confirmation alert send failed: {e}")
+        return False
+
+
 # =============================================================
 #   🎯  CHoCH ORIGIN ZONE DETECTION & ALERTS
 # =============================================================
@@ -1272,16 +1358,18 @@ def run_bot():
             stale_keys = [
                 k for k, v in list(state.items())
                 if k.startswith(f"{key_prefix}_")
-                and "_tapAlerted_" not in k
+                and "_tapAlerted_"     not in k
+                and "_confirmAlerted_" not in k
                 and v.get("zone_id") not in active_zone_ids
             ]
             for k in stale_keys:
                 zone_id = state[k].get("zone_id", "")
                 print(f"  Zone expired — removing: {zone_id[:50]}...")
                 del state[k]
-                tap_key = f"{key_prefix}_tapAlerted_{zone_id}"
-                if tap_key in state:
-                    del state[tap_key]
+                tap_key     = f"{key_prefix}_tapAlerted_{zone_id}"
+                confirm_key = f"{key_prefix}_confirmAlerted_{zone_id}"
+                if tap_key     in state: del state[tap_key]
+                if confirm_key in state: del state[confirm_key]
 
             if not _is_first_run:
                 # ── Tap alerts — closed bar, rejection close, HTF + FVG + SMC filtered ──
@@ -1342,12 +1430,76 @@ def run_bot():
                     if success:
                         print(f"  Tap alert sent!")
                         alerts_sent += 1
+                        # Store the full zone payload so the follow-up
+                        # confirmation-candle alert can reference it.
                         state[tap_key] = {
                             "zone_id":    zone["zone_id"],
                             "alerted_at": datetime.now().isoformat(),
+                            "side":       zone["side"],
+                            "zone_top":   zone["zone_top"],
+                            "zone_bot":   zone["zone_bot"],
+                            "entry":      zone["entry"],
+                            "sl":         zone["sl"],
+                            "tp1":        zone["tp1"],
+                            "tp2":        zone.get("tp2"),
+                            "tp3":        zone.get("tp3"),
                         }
                     else:
                         print(f"  [ERROR] Tap alert failed — will retry next run.")
+
+            # ── Follow-up confirmation-candle alert (third alert per zone) ──
+            if SEND_CONFIRMATION_ALERTS and not _is_first_run:
+                last_closed = candles[-2] if len(candles) >= 2 else None
+                if last_closed:
+                    o = float(last_closed[1])
+                    h = float(last_closed[2])
+                    l = float(last_closed[3])
+                    c = float(last_closed[4])
+
+                    for k in list(state.keys()):
+                        if not k.startswith(f"{key_prefix}_tapAlerted_"):
+                            continue
+                        rec = state[k]
+                        zone_id = rec.get("zone_id", "")
+                        conf_key = f"{key_prefix}_confirmAlerted_{zone_id}"
+                        if conf_key in state:
+                            continue
+
+                        # Expire pending confirmations after N hours
+                        try:
+                            tap_at = datetime.fromisoformat(rec.get("alerted_at", ""))
+                            if datetime.now() - tap_at > timedelta(hours=CONFIRMATION_WINDOW_HOURS):
+                                continue
+                        except Exception:
+                            continue
+
+                        # Need full zone data to inspect the candle vs the zone
+                        if "zone_top" not in rec or "zone_bot" not in rec or "side" not in rec:
+                            continue
+
+                        side     = rec["side"]
+                        zone_top = rec["zone_top"]
+                        zone_bot = rec["zone_bot"]
+
+                        # Candle must touch the zone AND be a confirmation candle
+                        if side == "buy":
+                            at_zone = l <= zone_top
+                        else:
+                            at_zone = h >= zone_bot
+                        if not at_zone:
+                            continue
+                        if not is_confirmation_candle(o, h, l, c, side):
+                            continue
+
+                        print(f"\n  ✅ Confirmation candle on {zone_id[:40]} — sending alert.")
+                        if send_discord_confirmation_alert(symbol, tf, rec):
+                            alerts_sent += 1
+                            state[conf_key] = {
+                                "zone_id":    zone_id,
+                                "alerted_at": datetime.now().isoformat(),
+                            }
+                        else:
+                            print(f"  [ERROR] Confirmation alert failed — will retry next run.")
 
             # ── Alert for new zones ──
             for zone in active_zones:
